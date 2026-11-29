@@ -1,0 +1,38 @@
+name: EMA Glue Scan
+
+on:
+  schedule:
+    # 每根 15m K 线收盘后 2 分钟运行 (UTC)
+    - cron: "2,17,32,47 * * * *"
+  workflow_dispatch:   # 允许手动点击运行
+
+concurrency:
+  group: ema-scan
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - run: pip install ccxt pandas requests
+
+      # 恢复上次已推送记录,避免同一根 K 线重复提醒
+      - uses: actions/cache@v4
+        with:
+          path: state.json
+          key: state-${{ github.run_id }}
+          restore-keys: state-
+
+      - name: Run scanner
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: python ema_glue_scanner.py --once
