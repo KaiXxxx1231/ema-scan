@@ -1,5 +1,5 @@
 """
-Bitget USDT 永续合约扫描器:15m EMA30/60/120 粘合 + 收线突破 + 1H 趋势过滤
+Bitget USDT 永续合约扫描器:15m EMA30/60/120 粘合 + 单根K线实体穿越三线 + 1H 趋势过滤
 依赖: pip install ccxt pandas requests
 环境变量: TG_TOKEN, TG_CHAT_ID (不设置则只打印)
 运行: python ema_glue_scanner.py          # 每根 15m K 线收盘后自动扫描
@@ -159,9 +159,10 @@ def analyze(symbol: str):
     glued_recent_prev = bool(glued.iloc[-1 - GLUE_BARS:-1].any())
 
     i = len(df) - 1
-    close, p_close = c.iloc[i], c.iloc[i - 1]
-    long_break = close > hi.iloc[i] and p_close <= hi.iloc[i - 1] and glued_recent_prev
-    short_break = close < lo.iloc[i] and p_close >= lo.iloc[i - 1] and glued_recent_prev
+    close, open_ = c.iloc[i], df["o"].iloc[i]
+    # 单根 K 线实体一次穿过三条 EMA: 开盘在三线下方 & 收盘在三线上方 (做空相反)
+    long_break = open_ < lo.iloc[i] and close > hi.iloc[i] and glued_recent_prev
+    short_break = open_ > hi.iloc[i] and close < lo.iloc[i] and glued_recent_prev
 
     res = {
         "symbol": symbol,
