@@ -2,9 +2,8 @@ name: EMA Glue Scan
 
 on:
   schedule:
-    # 每根 15m K 线收盘后 2 分钟运行 (UTC)
-    - cron: "2,17,32,47 * * * *"
-  workflow_dispatch:   # 允许手动点击运行
+    - cron: "0,15,30,45 * * * *"   # 备用: GitHub 自带定时(不稳定), 主要靠 cron-job.org 触发
+  workflow_dispatch:
 
 concurrency:
   group: ema-scan
@@ -21,17 +20,24 @@ jobs:
         with:
           python-version: "3.11"
 
-      - run: pip install ccxt pandas requests
+      - run: pip install requests
 
-      # 恢复上次已推送记录,避免同一根 K 线重复提醒
-      - uses: actions/cache@v4
+      # 恢复上次的模拟盘状态
+      - uses: actions/cache/restore@v4
         with:
-          path: state.json
-          key: state-${{ github.run_id }}
-          restore-keys: state-
+          path: paper_state.json
+          key: paper-${{ github.run_id }}
+          restore-keys: paper-
 
-      - name: Run scanner
+      - name: Run trader (single pass)
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-        run: python ema_glue_scanner.py --once
+        run: python ema_trader.py --once
+
+      # 无论成功失败都保存状态
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: paper_state.json
+          key: paper-${{ github.run_id }}
