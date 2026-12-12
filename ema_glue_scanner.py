@@ -15,7 +15,8 @@ EMA30/60/120 粘合 + 单根K线穿越 —— 模拟盘常驻机器人 (只用 B
 
 用法:
   python ema_trader.py --selftest   # 检查接口连通和数据解析
-  python ema_trader.py              # 常驻运行 (每根15m K线收盘后扫描, 每20秒检查订单)
+  python ema_trader.py              # 常驻运行 (适合一直开着的手机/小主机/VPS)
+  python ema_trader.py --once       # 单次运行: 推进订单 + 扫描一轮 (适合 GitHub Actions 每15分钟触发)
   python ema_trader.py --report     # 查看模拟盘统计
 """
 import datetime
@@ -47,7 +48,7 @@ TP_PCT = 0.02            # 止盈: 成本价 +-2%
 MIN_R_PCT = 0.002        # 止损距离小于 0.2% 的信号跳过 (仓位会被放得过大)
 MAX_R_PCT = 0.02         # 止损距离大于 2% 的信号跳过 (此时止盈不足 1R)
 PENDING_TTL_MIN = 0      # 挂单最长等待分钟数, 0 = 不限 (你的规则里没有, 默认关闭)
-STALE_SEC = 300          # 信号K线收盘超过这么多秒才处理, 视为过期不挂单
+STALE_SEC = 600          # 信号K线收盘超过这么多秒才处理, 视为过期不挂单
 
 # --- 模拟账户与风控 ---
 START_EQUITY = 10000.0
@@ -63,7 +64,7 @@ STOP_SLIP = 0.0005       # 止损成交的不利滑点
 
 # --- 消息展示 ---
 DISPLAY_LEVERAGE = 10    # 仅用于展示"保证金收益率"(价格涨跌幅 x 杠杆), 不影响仓位计算
-SUMMARY_TIME = (23, 55)  # 每天这个时间(北京时间)推送当日战绩
+SUMMARY_TIME = (23, 45)  # 每天这个时间之后(北京时间)推送一次当日战绩
 
 # --- 运行 ---
 POLL_SEC = 20            # 检查订单的间隔
@@ -74,6 +75,7 @@ TG_CHAT_ID = os.getenv("TG_CHAT_ID")
 
 GRAN_MS = {"1m": 60_000, "15m": 900_000, "1H": 3_600_000}
 SESSION = requests.Session()
+LAST_GLUED = False
 
 STATE = {
     "equity": START_EQUITY,
@@ -82,6 +84,7 @@ STATE = {
     "next_id": 1,
     "alerted": [],      # [symbol, bar_ts]
     "summary_day": "",
+    "stats": {},        # 每日扫描统计 {日期: {...}}
     "trades": [],
 }
 
@@ -231,6 +234,8 @@ def analyze(symbol):
     def glued(k): return (hi_(k) - lo_(k)) <= atr[k] * GLUE_MULT
 
     i = len(c) - 1
+    global LAST_GLUED
+    LAST_GLUED = glued(i)
     glued_recent = any(glued(k) for k in range(i - GLUE_BARS, i))
     hi, lo = hi_(i), lo_(i)
     # 单根K线实体一次穿过三条EMA
@@ -312,8 +317,24 @@ def daily_summary(day):
         f"合计 {s_['r']:+.2f}R ({s_['pnl']:+.1f} USDT, {s_['pnl'] / base_eq * 100:+.2f}%)\n"
         f"最好 {s_['best']:+.2f}R | 最差 {s_['worst']:+.2f}R\n"
         f"撤单 {canc} | 未了结 {left}\n"
+        f"{stats_line(day)}\n"
         f"模拟权益 {STATE['equity']:.1f}"
     )
+
+
+def day_stats(day):
+    st = STATE["stats"].setdefault(day, {"scans": 0, "raw": 0, "htf": 0, "placed": 0, "glued": 0})
+    for old in sorted(STATE["stats"])[:-7]:
+        STATE["stats"].pop(old, None)
+    return st
+
+
+def stats_line(day):
+    st = STATE["stats"].get(day)
+    if not st:
+        return "📡 今日尚无扫描记录"
+    return (f"📡 扫描 {st['scans']} 轮 | 出现信号 {st['raw']} | 1H过滤 {st['htf']} | "
+            f"挂单 {st['placed']} | 最近一轮粘合 {st['glued']}")
 
 
 def maybe_daily_summary():
@@ -348,7 +369,7 @@ def open_order(sig):
         "r_dist": r_dist, "be_px": entry + sgn * r_dist, "be_moved": False,
         "notional": notional, "risk_amt": risk_amt,
         "created_ms": int(time.time() * 1000),
-        "proc_ts": sig["bar_close_ms"] - 1,   # 从信号后的第一根 1m K 线开始处理
+        "proc_ts": int(time.time() // 60 * 60 * 1000),   # 只处理挂单创建之后的 1m K 线
         "fill_ts": None, "exit_ms": None, "result": "", "exit_px": None, "exit_reason": "", "pnl": 0.0, "r_mult": 0.0,
     }
     STATE["next_id"] += 1
@@ -470,6 +491,9 @@ def scan():
     alerted = {tuple(k) for k in STATE["alerted"]}
     last_mon = time.time()
     placed = 0
+    st = day_stats(today_str())
+    st["scans"] += 1
+    glued_cnt = 0
     for sym in symbols:
         if time.time() - last_mon >= POLL_SEC:
             monitor()
@@ -481,6 +505,7 @@ def scan():
             continue
         try:
             sig = analyze(sym)
+            glued_cnt += 1 if LAST_GLUED else 0
             time.sleep(0.06)
             if not sig:
                 continue
@@ -488,19 +513,23 @@ def scan():
             if key in alerted:
                 continue
             alerted.add(key)
+            st["raw"] += 1
             if time.time() * 1000 - sig["bar_close_ms"] > STALE_SEC * 1000:
                 print(f"{sym} 信号已过期, 跳过")
                 continue
             if USE_HTF and not htf_ok(sym, sig["side"]):
                 print(f"{sym} {sig['side']} 被 1H 趋势过滤")
+                st["htf"] += 1
                 continue
             if open_order(sig):
                 placed += 1
+                st["placed"] += 1
         except Exception as e:
             print(f"{sym} 失败: {e}")
+    st["glued"] = glued_cnt
     STATE["alerted"] = [list(k) for k in alerted]
     save_state()
-    print(f"本轮新挂单 {placed} 个, 当前活动订单 {len(active_trades())} 个")
+    print(f"本轮: 粘合 {glued_cnt} 个, 新挂单 {placed} 个, 当前活动订单 {len(active_trades())} 个")
 
 
 # ===================== 报告 / 自检 / 主循环 =====================
@@ -532,6 +561,17 @@ def selftest():
     print("自检完成")
 
 
+def once():
+    """单次运行: 先推进已有订单, 再扫描新信号, 再推进一次, 最后存档。"""
+    load_state()
+    roll_day()
+    monitor()
+    scan()
+    monitor()
+    maybe_daily_summary()
+    save_state()
+
+
 def next_boundary(now):
     return (now // 900 + 1) * 900 + 8   # 每根15m K线收盘后 8 秒
 
@@ -556,6 +596,8 @@ def main():
 if __name__ == "__main__":
     if "--selftest" in sys.argv:
         selftest()
+    elif "--once" in sys.argv:
+        once()
     elif "--report" in sys.argv:
         load_state()
         report()
