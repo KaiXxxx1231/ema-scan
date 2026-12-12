@@ -67,6 +67,7 @@ DISPLAY_LEVERAGE = 10    # 仅用于展示"保证金收益率"(价格涨跌幅 x
 SUMMARY_TIME = (23, 45)  # 每天这个时间之后(北京时间)推送一次当日战绩
 
 # --- 运行 ---
+HEARTBEAT_HOURS = 2      # 每隔这么多小时推一条"运行正常"心跳, 0 = 关闭; 扫描大面积失败时会立即告警
 POLL_SEC = 20            # 检查订单的间隔
 LOCAL_TZ = datetime.timezone(datetime.timedelta(hours=8))
 STATE_FILE = "paper_state.json"
@@ -76,6 +77,7 @@ TG_CHAT_ID = os.getenv("TG_CHAT_ID")
 GRAN_MS = {"1m": 60_000, "15m": 900_000, "1H": 3_600_000}
 SESSION = requests.Session()
 LAST_GLUED = False
+LAST_SCAN = {"ran": False, "n": 0, "fails": 0, "glued": 0, "err": ""}
 
 STATE = {
     "equity": START_EQUITY,
@@ -486,7 +488,9 @@ def scan():
         symbols = get_symbols()
     except Exception as e:
         print("获取合约列表失败:", e)
+        LAST_SCAN.update(ran=True, n=0, fails=0, glued=0, err=f"获取合约列表失败: {e}")
         return
+    LAST_SCAN.update(ran=True, n=len(symbols), fails=0, glued=0, err="")
     print(f"{fmt(time.time() * 1000)} 扫描 {len(symbols)} 个合约...")
     alerted = {tuple(k) for k in STATE["alerted"]}
     last_mon = time.time()
@@ -526,6 +530,10 @@ def scan():
                 st["placed"] += 1
         except Exception as e:
             print(f"{sym} 失败: {e}")
+            LAST_SCAN["fails"] += 1
+            if not LAST_SCAN["err"]:
+                LAST_SCAN["err"] = f"{sym}: {e}"
+    LAST_SCAN["glued"] = glued_cnt
     st["glued"] = glued_cnt
     STATE["alerted"] = [list(k) for k in alerted]
     save_state()
@@ -569,7 +577,31 @@ def once():
     scan()
     monitor()
     maybe_daily_summary()
+    maybe_heartbeat()
     save_state()
+
+
+def maybe_heartbeat():
+    now = time.time()
+    n, fails = LAST_SCAN["n"], LAST_SCAN["fails"]
+    if LAST_SCAN["ran"] and (n == 0 or fails > max(5, n * 0.3)):
+        if now - STATE.get("last_err_alert", 0) >= 3600:
+            STATE["last_err_alert"] = now
+            tg(f"⚠️ 扫描异常 {fmt(now * 1000)}\n扫描 {n} 个, 失败 {fails} 个\n首个错误: {LAST_SCAN['err'][:200]}")
+            save_state()
+        return
+    if HEARTBEAT_HOURS and now - STATE.get("last_heartbeat", 0) >= HEARTBEAT_HOURS * 3600:
+        STATE["last_heartbeat"] = now
+        s_ = today_stats(today_str())
+        if LAST_SCAN["ran"]:
+            scan_txt = f"最近一轮: 扫描 {n} 个, 失败 {fails} 个, 粘合 {LAST_SCAN['glued']} 个"
+        else:
+            scan_txt = "今日已触发亏损上限, 暂停开新单"
+        tg(
+            f"💓 模拟盘运行正常 {fmt(now * 1000)}\n{scan_txt}\n"
+            f"活动订单 {len(active_trades())} | 今日 {s_['w']}胜{s_['l']}负 | 权益 {STATE['equity']:.1f}"
+        )
+        save_state()
 
 
 def next_boundary(now):
@@ -587,6 +619,7 @@ def main():
             maybe_daily_summary()
             if time.time() >= nxt:
                 scan()
+                maybe_heartbeat()
                 nxt = next_boundary(time.time())
         except Exception:
             traceback.print_exc()
