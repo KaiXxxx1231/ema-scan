@@ -5,31 +5,23 @@
 EMA30/60/120 粘合 + 单根K线穿越
 模拟盘常驻机器人
 
-新增过滤规则：
-1. 1H MA5 价格过滤
-   做多：15m信号收盘价 > 1H MA5
-   做空：15m信号收盘价 < 1H MA5
+策略：
+1. 15m EMA30/60/120粘合 + 单根K线实体穿越
+2. 1H MA5价格过滤
+3. 1H + 4H EMA30/60趋势排列过滤
+4. 只使用已收盘K线
 
-2. 1H + 4H EMA30/60趋势过滤
-   做多：1H EMA30 > EMA60 且 4H EMA30 > EMA60
-   做空：1H EMA30 < EMA60 且 4H EMA30 < EMA60
-
-所有高周期数据只使用已收盘K线。
-
-原有功能：
-- EMA30/60/120粘合
-- 单根K线实体穿越三条EMA
-- ATR止损
-- 1H MA5价格过滤
-- 1H/4H EMA30/60排列过滤
-- 限价模拟挂单
-- 2%价格止盈
-- 1R保本机制
-- 手续费及滑点
-- 仓位和风险控制
-- 每日亏损限制
-- Telegram通知
-- 状态持久化
+交易管理：
+1. 限价模拟挂单
+2. 2%价格止盈
+3. 原始止损
+4. 浮盈达到1R，限价减仓70%
+5. 剩余30%继续执行原保本策略
+6. 手续费及滑点
+7. 仓位和风险控制
+8. 不设置每日亏损熔断
+9. Telegram通知
+10. 状态持久化
 
 依赖：
 pip install requests
@@ -76,14 +68,12 @@ SL_BUF = 0.5
 MIN_QUOTE_VOL = 5_000_000
 MAX_SYMBOLS = 300
 
-# ---------------- 新增趋势过滤 ----------------
+# ---------------- 高周期过滤 ----------------
 
 USE_HTF = True
 
-# 1H MA5
 MA_FILTER_LEN = 5
 
-# 1H / 4H EMA趋势
 TREND_EMA_FAST = 30
 TREND_EMA_SLOW = 60
 
@@ -107,7 +97,12 @@ MAX_LEV = 5.0
 
 MAX_POS = 5
 
+# 取消每日亏损熔断
 DAILY_LOSS_PCT = 0
+
+# ---------------- 1R限价减仓 ----------------
+
+PARTIAL_CLOSE_PCT = 0.70
 
 # ---------------- 交易费用 ----------------
 
@@ -115,6 +110,8 @@ FEE_MAKER = 0.0002
 FEE_TAKER = 0.0006
 
 STOP_SLIP = 0.0005
+
+# ---------------- 保本设置 ----------------
 
 BE_MODE = "limit"
 
@@ -153,7 +150,6 @@ GRAN_MS = {
     "1H": 3_600_000,
     "4H": 14_400_000,
 }
-
 
 SESSION = requests.Session()
 
@@ -279,6 +275,35 @@ def migrate_trade(t):
     t.setdefault("exit_ms", None)
     t.setdefault("result", "")
     t.setdefault("fill_ts", None)
+
+    # -------------------------
+    # 兼容旧订单的1R减仓字段
+    # -------------------------
+
+    t.setdefault(
+        "partial_closed",
+        False
+    )
+
+    t.setdefault(
+        "partial_pnl",
+        0.0
+    )
+
+    t.setdefault(
+        "partial_exit_px",
+        None
+    )
+
+    t.setdefault(
+        "partial_exit_ms",
+        None
+    )
+
+    t.setdefault(
+        "original_notional",
+        t.get("notional", 0.0)
+    )
 
 
 def load_state():
@@ -455,7 +480,6 @@ def get_candles(symbol, gran, limit=300):
 
         ts = int(r[0])
 
-        # 过滤尚未收盘的K线
         if ts + bar <= now_ms:
 
             out.append(
@@ -618,8 +642,6 @@ def analyze(symbol):
     hi = hi_(i)
     lo = lo_(i)
 
-    # 单根K线实体完整穿越三条EMA
-
     long_sig = (
         o[i] < lo
         and c[i] > hi
@@ -662,36 +684,19 @@ def analyze(symbol):
 
 
 # =====================================================
-# 九、新增：1H MA5 + 1H/4H EMA30/60过滤
+# 九、1H MA5 + 1H/4H EMA30/60过滤
 # =====================================================
 
 def htf_ok(symbol, side, signal_price):
-    """
-    三项条件必须全部通过：
-
-    做多：
-        1. 信号价格 > 1H MA5
-        2. 1H EMA30 > EMA60
-        3. 4H EMA30 > EMA60
-
-    做空：
-        1. 信号价格 < 1H MA5
-        2. 1H EMA30 < EMA60
-        3. 4H EMA30 < EMA60
-
-    所有数据均为已收盘K线。
-    """
 
     try:
 
-        # 获取1H行情
         cs_1h = get_candles(
             symbol,
             "1H",
             300
         )
 
-        # 获取4H行情
         cs_4h = get_candles(
             symbol,
             "4H",
@@ -719,145 +724,87 @@ def htf_ok(symbol, side, signal_price):
             for x in cs_4h
         ]
 
-        # -------------------------
-        # 条件1：1H MA5
-        # -------------------------
+        # 1H MA5
 
-        ma5_values = sma(
+        ma5_1h = sma(
             close_1h,
             MA_FILTER_LEN
-        )
-
-        ma5_1h = ma5_values[-1]
+        )[-1]
 
         if ma5_1h is None:
             return False
 
+        # 1H EMA
+
+        ema30_1h = ema(
+            close_1h,
+            TREND_EMA_FAST
+        )[-1]
+
+        ema60_1h = ema(
+            close_1h,
+            TREND_EMA_SLOW
+        )[-1]
+
+        # 4H EMA
+
+        ema30_4h = ema(
+            close_4h,
+            TREND_EMA_FAST
+        )[-1]
+
+        ema60_4h = ema(
+            close_4h,
+            TREND_EMA_SLOW
+        )[-1]
+
         if side == "long":
 
-            if signal_price <= ma5_1h:
+            price_ok = (
+                signal_price > ma5_1h
+            )
 
-                print(
-                    f"{symbol} 做多过滤失败："
-                    f"价格 {px(signal_price)} "
-                    f"未站上1H MA5 {px(ma5_1h)}"
-                )
+            trend_1h_ok = (
+                ema30_1h > ema60_1h
+            )
 
-                return False
+            trend_4h_ok = (
+                ema30_4h > ema60_4h
+            )
 
         elif side == "short":
 
-            if signal_price >= ma5_1h:
+            price_ok = (
+                signal_price < ma5_1h
+            )
 
-                print(
-                    f"{symbol} 做空过滤失败："
-                    f"价格 {px(signal_price)} "
-                    f"未跌破1H MA5 {px(ma5_1h)}"
-                )
+            trend_1h_ok = (
+                ema30_1h < ema60_1h
+            )
 
-                return False
+            trend_4h_ok = (
+                ema30_4h < ema60_4h
+            )
 
         else:
 
             return False
 
-        # -------------------------
-        # 条件2：1H EMA30/60
-        # -------------------------
-
-        ema30_1h = ema(
-            close_1h,
-            TREND_EMA_FAST
+        result = (
+            price_ok
+            and trend_1h_ok
+            and trend_4h_ok
         )
 
-        ema60_1h = ema(
-            close_1h,
-            TREND_EMA_SLOW
+        print(
+            f"{symbol} {side} HTF过滤: "
+            f"价格={price_ok}, "
+            f"1H趋势={trend_1h_ok}, "
+            f"4H趋势={trend_4h_ok}, "
+            f"结果={result}"
         )
 
-        # -------------------------
-        # 条件3：4H EMA30/60
-        # -------------------------
-
-        ema30_4h = ema(
-            close_4h,
-            TREND_EMA_FAST
-        )
-
-        ema60_4h = ema(
-            close_4h,
-            TREND_EMA_SLOW
-        )
-
-        # -------------------------
-        # 多头排列
-        # -------------------------
-
-        if side == "long":
-
-            cond_1h = (
-                ema30_1h[-1]
-                > ema60_1h[-1]
-            )
-
-            cond_4h = (
-                ema30_4h[-1]
-                > ema60_4h[-1]
-            )
-
-            if not cond_1h:
-
-                print(
-                    f"{symbol} 做多过滤失败："
-                    "1H EMA30未高于EMA60"
-                )
-
-                return False
-
-            if not cond_4h:
-
-                print(
-                    f"{symbol} 做多过滤失败："
-                    "4H EMA30未高于EMA60"
-                )
-
-                return False
-
-        # -------------------------
-        # 空头排列
-        # -------------------------
-
-        elif side == "short":
-
-            cond_1h = (
-                ema30_1h[-1]
-                < ema60_1h[-1]
-            )
-
-            cond_4h = (
-                ema30_4h[-1]
-                < ema60_4h[-1]
-            )
-
-            if not cond_1h:
-
-                print(
-                    f"{symbol} 做空过滤失败："
-                    "1H EMA30未低于EMA60"
-                )
-
-                return False
-
-            if not cond_4h:
-
-                print(
-                    f"{symbol} 做空过滤失败："
-                    "4H EMA30未低于EMA60"
-                )
-
-                return False
-
-        return True
+        return result
 
     except Exception as e:
 
@@ -904,6 +851,7 @@ def roll_day():
         )
 
 
+# 每日亏损熔断已取消
 def daily_paused():
 
     return False
@@ -1212,6 +1160,16 @@ def open_order(sig):
 
         "notional": notional,
 
+        "original_notional": notional,
+
+        "partial_closed": False,
+
+        "partial_pnl": 0.0,
+
+        "partial_exit_px": None,
+
+        "partial_exit_ms": None,
+
         "risk_amt": risk_amt,
 
         "created_ms": int(
@@ -1257,6 +1215,7 @@ def open_order(sig):
         f"目标 {'+' if sgn > 0 else '-'}"
         f"{TP_PCT * 100:.0f}%, "
         f"R={r_pct * 100:.2f}%)\n"
+        f"1R减仓: {PARTIAL_CLOSE_PCT * 100:.0f}%\n"
         +
         (
             (
@@ -1285,7 +1244,98 @@ def open_order(sig):
 
 
 # =====================================================
-# 十四、平仓处理
+# 十四、1R限价减仓70%
+# =====================================================
+
+def partial_close_trade(t, exit_px, exit_ms):
+    """
+    浮盈达到1R后：
+    限价减仓原始仓位的70%。
+
+    剩余30%继续执行原来的保本、
+    止盈和止损逻辑。
+    """
+
+    if t.get("partial_closed"):
+        return
+
+    if t["status"] != "open":
+        return
+
+    original_notional = t.get(
+        "original_notional",
+        t["notional"]
+    )
+
+    close_notional = (
+        original_notional
+        * PARTIAL_CLOSE_PCT
+    )
+
+    close_notional = min(
+        close_notional,
+        t["notional"]
+    )
+
+    if close_notional <= 0:
+        return
+
+    sgn = (
+        1
+        if t["side"] == "long"
+        else -1
+    )
+
+    # 1R限价减仓，按Maker成交
+    gross = (
+        sgn
+        * (
+            exit_px / t["entry"] - 1
+        )
+    )
+
+    # 本次减仓对应的入场手续费和出场手续费
+    fee = (
+        FEE_MAKER
+        + FEE_MAKER
+    )
+
+    pnl = close_notional * (
+        gross - fee
+    )
+
+    # 立即计入模拟账户权益
+    STATE["equity"] += pnl
+
+    # 保存部分平仓信息
+    t["partial_closed"] = True
+
+    t["partial_pnl"] = pnl
+
+    t["partial_exit_px"] = exit_px
+
+    t["partial_exit_ms"] = exit_ms
+
+    # 扣除已经减掉的仓位
+    t["notional"] -= close_notional
+
+    tg(
+        f"💰 #{base(t['symbol'])}/USDT "
+        f"1R限价减仓成交\n"
+        f"减仓比例: {PARTIAL_CLOSE_PCT * 100:.0f}%\n"
+        f"减仓金额: {close_notional:.2f} USDT\n"
+        f"成交价格: {px(exit_px)}\n"
+        f"本次已实现: {pnl:+.2f} USDT\n"
+        f"剩余仓位: {t['notional']:.2f} USDT\n"
+        f"剩余30%继续执行原保本策略 "
+        f"[模拟 #{t['id']}]"
+    )
+
+    save_state()
+
+
+# =====================================================
+# 十五、平仓处理
 # =====================================================
 
 def close_trade(
@@ -1327,11 +1377,23 @@ def close_trade(
         )
     )
 
-    pnl = (
+    # 剩余仓位的盈亏
+    remaining_pnl = (
         t["notional"]
         * (
             gross - fee
         )
+    )
+
+    # 累计之前70%减仓的已实现盈亏
+    partial_pnl = t.get(
+        "partial_pnl",
+        0.0
+    )
+
+    total_pnl = (
+        partial_pnl
+        + remaining_pnl
     )
 
     if reason == "止盈":
@@ -1353,17 +1415,19 @@ def close_trade(
         status="closed",
         exit_px=exit_px,
         exit_reason=reason,
-        pnl=pnl,
+        pnl=total_pnl,
         exit_ms=exit_ms,
         result=result,
         r_mult=(
-            pnl / t["risk_amt"]
+            total_pnl / t["risk_amt"]
             if t["risk_amt"]
             else 0.0
         )
     )
 
-    STATE["equity"] += pnl
+    # 只增加剩余仓位的平仓盈亏
+    # 部分减仓盈亏此前已经计入权益
+    STATE["equity"] += remaining_pnl
 
     roi = (
         gross - fee
@@ -1409,18 +1473,32 @@ def close_trade(
         )
     )
 
+    partial_info = ""
+
+    if t.get("partial_closed"):
+
+        partial_info = (
+            f"1R减仓收益: {partial_pnl:+.2f} USDT\n"
+        )
+
     tg(
         f"{head} ({DISPLAY_LEVERAGE}x)\n"
         f"Period: {dur_str(hold)} ⏰\n"
+        f"{partial_info}"
+        f"本次剩余仓位盈亏: "
+        f"{remaining_pnl:+.2f} USDT\n"
+        f"整笔交易累计: {total_pnl:+.2f} USDT\n"
         f"{t['r_mult']:+.2f}R | "
         f"价格 {gross * 100:+.2f}% | "
         f"出场 {px(exit_px)}\n"
         f"{footer()} [模拟]"
     )
 
+    save_state()
+
 
 # =====================================================
-# 十五、订单推进
+# 十六、订单推进
 # =====================================================
 
 def process_trade(t, candles):
@@ -1464,8 +1542,6 @@ def process_trade(t, candles):
                     f"限价成交 @ {px(t['entry'])} "
                     f"[模拟 #{t['id']}]"
                 )
-
-                # 成交K线同时触及止损，保守按止损处理
 
                 stop_same = (
                     l <= t["sl"]
@@ -1593,6 +1669,13 @@ def process_trade(t, candles):
                     and not t["be_moved"]
                 ):
 
+                    # 达到1R，先减仓70%
+                    partial_close_trade(
+                        t,
+                        t["be_px"],
+                        ts + 60_000
+                    )
+
                     t["be_moved"] = True
 
                     sgn = (
@@ -1638,7 +1721,6 @@ def process_trade(t, candles):
             # -------------------------
 
             # 原始止损始终有效
-
             if stop_hit:
 
                 close_trade(
@@ -1651,7 +1733,8 @@ def process_trade(t, candles):
 
                 return
 
-            # 保本限价单已挂出，从下一根K线开始判断
+            # 保本限价单已挂出
+            # 从下一根K线开始判断
 
             if t["be_trig"]:
 
@@ -1673,6 +1756,8 @@ def process_trade(t, candles):
 
                     return
 
+            # 如果此前已经达到1R，
+            # 当前K线触及止盈，剩余仓位止盈
             if tp_hit:
 
                 close_trade(
@@ -1685,25 +1770,38 @@ def process_trade(t, candles):
 
                 return
 
+            # -------------------------
             # 第一步：浮盈达到1R
+            # -------------------------
 
             if not t["be_armed"]:
 
                 if be_hit:
 
+                    # 标记保本策略启动
                     t["be_armed"] = True
 
+                    # 1R限价减仓70%
+                    partial_close_trade(
+                        t,
+                        t["be_px"],
+                        ts + 60_000
+                    )
+
                     tg(
-                        f"🛡 {nm} 浮盈达1R, "
-                        f"保本单就绪: "
+                        f"🛡 {nm} 浮盈达1R，保本策略启动\n"
+                        f"已完成70%限价减仓\n"
+                        f"剩余30%继续持有\n"
                         f"价格回到成本 "
-                        f"{px(t['entry'])} 时触发, "
-                        f"挂限价 "
+                        f"{px(t['entry'])} 时触发保本\n"
+                        f"保本限价: "
                         f"{px(t['be_limit_px'])} "
                         f"[模拟 #{t['id']}]"
                     )
 
+            # -------------------------
             # 第二步：回到成本价
+            # -------------------------
 
             elif not t["be_trig"]:
 
@@ -1728,7 +1826,7 @@ def process_trade(t, candles):
 
 
 # =====================================================
-# 十六、订单监控
+# 十七、订单监控
 # =====================================================
 
 def monitor():
@@ -1774,21 +1872,14 @@ def monitor():
 
 
 # =====================================================
-# 十七、扫描交易信号
+# 十八、扫描交易信号
 # =====================================================
 
 def scan():
 
     roll_day()
 
-    if daily_paused():
-
-        print(
-            "已触发单日亏损上限, "
-            "今日不再开新单"
-        )
-
-        return
+    # 已取消每日亏损熔断
 
     try:
 
@@ -1870,9 +1961,7 @@ def scan():
 
         try:
 
-            # -------------------------
             # 第一步：15分钟信号
-            # -------------------------
 
             sig = analyze(sym)
 
@@ -1899,9 +1988,7 @@ def scan():
 
             st["raw"] += 1
 
-            # -------------------------
             # 第二步：过期过滤
-            # -------------------------
 
             if (
                 time.time() * 1000
@@ -1915,9 +2002,7 @@ def scan():
 
                 continue
 
-            # -------------------------
-            # 第三步：新增高周期过滤
-            # -------------------------
+            # 第三步：高周期过滤
 
             if USE_HTF:
 
@@ -1936,9 +2021,7 @@ def scan():
 
                     continue
 
-            # -------------------------
             # 第四步：创建模拟订单
-            # -------------------------
 
             if open_order(sig):
 
@@ -1980,7 +2063,7 @@ def scan():
 
 
 # =====================================================
-# 十八、模拟盘报告
+# 十九、模拟盘报告
 # =====================================================
 
 def report():
@@ -2047,17 +2130,27 @@ def report():
 
         for t in closed[-10:]:
 
+            partial_info = ""
+
+            if t.get("partial_closed"):
+
+                partial_info = (
+                    f" 1R减仓:{t['partial_pnl']:+.2f}U"
+                )
+
             print(
                 f"  #{t['id']} "
                 f"{t['symbol']} "
                 f"{t['side']} "
                 f"{t['exit_reason']} "
-                f"{t['r_mult']:+.2f}R"
+                f"{t['r_mult']:+.2f}R "
+                f"累计:{t['pnl']:+.2f}U"
+                f"{partial_info}"
             )
 
 
 # =====================================================
-# 十九、自检
+# 二十、自检
 # =====================================================
 
 def selftest():
@@ -2082,6 +2175,14 @@ def selftest():
             300
         )
 
+        if not cs:
+
+            print(
+                f"BTCUSDT {g}: 无已收盘K线"
+            )
+
+            continue
+
         print(
             f"BTCUSDT {g}: "
             f"{len(cs)} 根已收盘, "
@@ -2094,24 +2195,28 @@ def selftest():
         analyze("BTCUSDT")
     )
 
-    print(
-        "BTCUSDT 做多过滤测试:",
-        htf_ok(
-            "BTCUSDT",
-            "long",
-            get_candles(
-                "BTCUSDT",
-                "15m",
-                2
-            )[-1][4]
-        )
+    cs = get_candles(
+        "BTCUSDT",
+        "15m",
+        2
     )
+
+    if cs:
+
+        print(
+            "BTCUSDT 做多过滤测试:",
+            htf_ok(
+                "BTCUSDT",
+                "long",
+                cs[-1][4]
+            )
+        )
 
     print("自检完成")
 
 
 # =====================================================
-# 二十、单次运行
+# 二十一、单次运行
 # =====================================================
 
 def once():
@@ -2134,7 +2239,7 @@ def once():
 
 
 # =====================================================
-# 二十一、心跳监控
+# 二十二、心跳监控
 # =====================================================
 
 def maybe_heartbeat():
@@ -2198,8 +2303,7 @@ def maybe_heartbeat():
         else:
 
             scan_txt = (
-                "今日已触发亏损上限, "
-                "暂停开新单"
+                "等待下一轮扫描"
             )
 
         tg(
@@ -2215,7 +2319,7 @@ def maybe_heartbeat():
 
 
 # =====================================================
-# 二十二、15分钟扫描边界
+# 二十三、15分钟扫描边界
 # =====================================================
 
 def next_boundary(now):
@@ -2226,7 +2330,7 @@ def next_boundary(now):
 
 
 # =====================================================
-# 二十三、主程序
+# 二十四、主程序
 # =====================================================
 
 def main():
@@ -2245,7 +2349,10 @@ def main():
         f"做多: 价格在MA5上方, "
         f"1H/4H EMA30>EMA60\n"
         f"做空: 价格在MA5下方, "
-        f"1H/4H EMA30<EMA60"
+        f"1H/4H EMA30<EMA60\n"
+        f"1R管理: 限价减仓70%, "
+        f"剩余30%执行原保本策略\n"
+        f"每日亏损熔断: 已关闭"
     )
 
     nxt = next_boundary(
@@ -2278,7 +2385,7 @@ def main():
 
 
 # =====================================================
-# 二十四、程序入口
+# 二十五、程序入口
 # =====================================================
 
 if __name__ == "__main__":
