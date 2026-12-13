@@ -134,10 +134,24 @@ def tg(text):
         print("Telegram 发送失败:", e)
 
 
+def migrate_trade(t):
+    """给旧版本保存的订单补上新字段, 避免 KeyError。"""
+    sgn = 1 if t.get("side") == "long" else -1
+    t.setdefault("be_moved", False)
+    t.setdefault("be_armed", False)
+    t.setdefault("be_trig", False)
+    t.setdefault("be_limit_px", t["entry"] * (1 + sgn * BE_LIMIT_ROI / DISPLAY_LEVERAGE))
+    t.setdefault("exit_ms", None)
+    t.setdefault("result", "")
+    t.setdefault("fill_ts", None)
+
+
 def load_state():
     try:
         with open(STATE_FILE, encoding="utf-8") as f:
             STATE.update(json.load(f))
+        for t in STATE["trades"]:
+            migrate_trade(t)
     except FileNotFoundError:
         pass
     except Exception as e:
@@ -432,6 +446,7 @@ def close_trade(t, exit_px, reason, taker, exit_ms):
 
 def process_trade(t, candles):
     """用已收盘的 1m K 线推进一笔订单。candles 旧->新。"""
+    migrate_trade(t)
     long_ = t["side"] == "long"
     for ts, o, h, l, c in candles:
         t["proc_ts"] = ts
