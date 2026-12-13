@@ -4,10 +4,11 @@ EMA30/60/120 粘合 + 单根K线穿越 —— 模拟盘常驻机器人 (只用 B
 
 规则:
   入场   信号K线收盘价(触发价=成本)挂限价单
-  止盈   成本价 ±2% 的限价单
+  止盈   限价单, 成本价 ± 2% (价格涨跌幅)
   止损   三线另一侧 ± 0.5ATR, 它与成本的距离 = 1R
   撤单   限价单还没成交, 价格先到止盈价 -> 撤销挂单
-  保本   持仓浮盈 >= 1R -> 止损移到成本价
+  保本   持仓浮盈 >= 1R 后, 价格回到成本价(触发价=成本) -> 挂限价平仓单, 委托价 = 成本 ± 2%收益率
+         (2% 为保证金收益率, 按 DISPLAY_LEVERAGE 折算成价格; 限价单成交前原止损始终有效)
   风控   每单风险 RISK_PCT, 最多 MAX_POS 单, 单日亏损达 DAILY_LOSS_PCT 停止开新单
 
 依赖: pip install requests   (不需要 pandas / ccxt, 手机 Termux 也能装)
@@ -44,9 +45,9 @@ MIN_QUOTE_VOL = 5_000_000
 MAX_SYMBOLS = 300
 
 # --- 下单规则 ---
-TP_PCT = 0.02            # 止盈: 成本价 +-2%
+TP_PCT = 0.02            # 止盈: 成本价 ±2% (价格涨跌幅)
 MIN_R_PCT = 0.002        # 止损距离小于 0.2% 的信号跳过 (仓位会被放得过大)
-MAX_R_PCT = 0.02         # 止损距离大于 2% 的信号跳过 (此时止盈不足 1R)
+MAX_R_PCT = 0.02         # 止损距离大于 2% 的信号跳过 (此时止盈不足 1R, 保本规则也无从触发)
 PENDING_TTL_MIN = 0      # 挂单最长等待分钟数, 0 = 不限 (你的规则里没有, 默认关闭)
 STALE_SEC = 600          # 信号K线收盘超过这么多秒才处理, 视为过期不挂单
 
@@ -61,9 +62,12 @@ DAILY_LOSS_PCT = 0.03    # 单日已实现亏损达 3% 停止开新单
 FEE_MAKER = 0.0002
 FEE_TAKER = 0.0006
 STOP_SLIP = 0.0005       # 止损成交的不利滑点
+BE_MODE = "limit"        # "limit": 回到成本价触发后挂限价单(当前规则); "stop": 旧方式, 浮盈1R直接把止损移到保本价
+BE_LIMIT_ROI = 0.02      # 保本限价单的委托价 = 成本 ± 此保证金收益率 / 杠杆
+BE_COVER_COST = True     # 保本止损 = 成本价 + 往返手续费 + 滑点, 触发后净收益约为 0 (False 则直接放在成本价)
 
 # --- 消息展示 ---
-DISPLAY_LEVERAGE = 10    # 仅用于展示"保证金收益率"(价格涨跌幅 x 杠杆), 不影响仓位计算
+DISPLAY_LEVERAGE = 10    # 展示"保证金收益率"(价格涨跌幅 x 杠杆), 同时用于把 BE_LIMIT_ROI 折算成价格, 不影响仓位计算
 SUMMARY_TIME = (23, 45)  # 每天这个时间之后(北京时间)推送一次当日战绩
 
 # --- 运行 ---
@@ -369,6 +373,8 @@ def open_order(sig):
         "id": STATE["next_id"], "symbol": sig["symbol"], "side": side, "status": "pending",
         "entry": entry, "sl0": sl, "sl": sl, "tp": entry * (1 + sgn * TP_PCT),
         "r_dist": r_dist, "be_px": entry + sgn * r_dist, "be_moved": False,
+        "be_armed": False, "be_trig": False,
+        "be_limit_px": entry * (1 + sgn * BE_LIMIT_ROI / DISPLAY_LEVERAGE),
         "notional": notional, "risk_amt": risk_amt,
         "created_ms": int(time.time() * 1000),
         "proc_ts": int(time.time() // 60 * 60 * 1000),   # 只处理挂单创建之后的 1m K 线
@@ -380,7 +386,10 @@ def open_order(sig):
     tg(
         f"{dir_}{sig['symbol']}.P 入场: {px(entry)} 目标: {px(t['tp'])} 止损: {px(sl)}\n"
         f"(限价挂单 #{t['id']}, 目标 {'+' if sgn > 0 else '-'}{TP_PCT * 100:.0f}%, R={r_pct * 100:.2f}%)\n"
-        f"保本触发 {px(t['be_px'])} (浮盈1R) | 仓位 {notional:.0f} USDT, 风险 {risk_amt:.1f}\n"
+        + (("保本: 止盈价不足 1R, 本单不会触发保本\n" if (sgn * (t["tp"] - t["be_px"]) <= 0)
+            else f"保本: 浮盈1R({px(t['be_px'])})后回到成本, 挂限价 {px(t['be_limit_px'])}\n")
+           if BE_MODE == "limit" else f"保本触发 {px(t['be_px'])} (浮盈1R)\n")
+        + f"仓位 {notional:.0f} USDT, 风险 {risk_amt:.1f}\n"
         f"信号K线收盘 {fmt(sig['bar_close_ms'])} [模拟]"
     )
     return True
@@ -395,7 +404,7 @@ def close_trade(t, exit_px, reason, taker, exit_ms):
     pnl = t["notional"] * (gross - fee)
     if reason == "止盈":
         result = "win"
-    elif t["be_moved"]:
+    elif reason == "保本限价" or t["be_moved"]:
         result = "be"
     else:
         result = "loss"
@@ -406,6 +415,8 @@ def close_trade(t, exit_px, reason, taker, exit_ms):
     name = f"#{base(t['symbol'])}/USDT"
     if result == "win":
         head = f"{name} Take-Profit ✅\nProfit: {roi:.4f}% 📈"
+    elif reason == "保本限价":
+        head = f"{name} 保本限价成交 🔒\nProfit: {roi:.4f}%"
     elif result == "be":
         head = f"{name} 保本出场 ➖\nProfit: {roi:.4f}%"
     else:
@@ -450,16 +461,49 @@ def process_trade(t, candles):
             stop_hit = (l <= t["sl"]) if long_ else (h >= t["sl"])
             tp_hit = (h >= t["tp"]) if long_ else (l <= t["tp"])
             be_hit = (h >= t["be_px"]) if long_ else (l <= t["be_px"])
-            if stop_hit:   # 同一根里止损与止盈都触及时, 保守按止损
-                close_trade(t, t["sl"], "保本止损" if t["be_moved"] else "止损", True, ts + 60_000)
+            nm = f"#{base(t['symbol'])}/USDT"
+            if BE_MODE == "stop" or t.get("be_moved"):
+                # 旧方式: 浮盈1R直接把止损移到保本价
+                if stop_hit:   # 同一根里止损与止盈都触及时, 保守按止损
+                    close_trade(t, t["sl"], "保本止损" if t["be_moved"] else "止损", True, ts + 60_000)
+                    return
+                if tp_hit:
+                    close_trade(t, t["tp"], "止盈", False, ts + 60_000)
+                    return
+                if be_hit and not t["be_moved"]:
+                    t["be_moved"] = True
+                    sgn = 1 if long_ else -1
+                    if BE_COVER_COST:
+                        t["sl"] = t["entry"] * (1 + sgn * (FEE_MAKER + FEE_TAKER)) / (1 - sgn * STOP_SLIP)
+                    else:
+                        t["sl"] = t["entry"]
+                    tg(f"🛡 {nm} 浮盈达 1R, 止损移到保本价 {px(t['sl'])} "
+                       f"(成本 {px(t['entry'])} + 手续费滑点) [模拟 #{t['id']}]")
+                continue
+
+            # ---- 新规则: 触发价=成本, 触发后挂限价单(成本 ± 2%收益率) ----
+            if stop_hit:   # 原止损始终有效 (保守: 同一根里先按止损)
+                close_trade(t, t["sl"], "止损", True, ts + 60_000)
                 return
+            if t["be_trig"]:   # 限价单已挂出, 从下一根起判断成交
+                lim_hit = (h >= t["be_limit_px"]) if long_ else (l <= t["be_limit_px"])
+                if lim_hit:
+                    close_trade(t, t["be_limit_px"], "保本限价", False, ts + 60_000)
+                    return
             if tp_hit:
                 close_trade(t, t["tp"], "止盈", False, ts + 60_000)
                 return
-            if be_hit and not t["be_moved"]:
-                t["be_moved"] = True
-                t["sl"] = t["entry"]
-                tg(f"🛡 #{base(t['symbol'])}/USDT 浮盈达 1R, 止损移到成本 {px(t['entry'])} [模拟 #{t['id']}]")
+            if not t["be_armed"]:
+                if be_hit:
+                    t["be_armed"] = True
+                    tg(f"🛡 {nm} 浮盈达 1R, 保本单就绪: 价格回到成本 {px(t['entry'])} 时触发, "
+                       f"挂限价 {px(t['be_limit_px'])} [模拟 #{t['id']}]")
+            elif not t["be_trig"]:
+                back = (l <= t["entry"]) if long_ else (h >= t["entry"])
+                if back:
+                    t["be_trig"] = True
+                    tg(f"🛡 {nm} 回到成本价, 已挂保本限价单 @ {px(t['be_limit_px'])} "
+                       f"(成交前原止损 {px(t['sl'])} 仍有效) [模拟 #{t['id']}]")
 
 
 def monitor():
