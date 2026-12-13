@@ -107,7 +107,7 @@ MAX_LEV = 5.0
 
 MAX_POS = 5
 
-DAILY_LOSS_PCT = 0.03
+DAILY_LOSS_PCT = 0
 
 # ---------------- 交易费用 ----------------
 
@@ -906,16 +906,7 @@ def roll_day():
 
 def daily_paused():
 
-    lost = (
-        STATE["day_start_equity"]
-        - STATE["equity"]
-    )
-
-    return (
-        lost
-        >= DAILY_LOSS_PCT
-        * STATE["day_start_equity"]
-    )
+    return False
 
 
 # =====================================================
