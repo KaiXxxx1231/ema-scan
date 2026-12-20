@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""趋势线扫流动性 + 4H突破回踩 监控 (Bitget USDT永续 -> Telegram)
+"""趋势线扫流动性 + 4H突破回踩 监控1 (Bitget USDT永续 -> Telegram)
 
 逻辑(与 Pine 策略一致, 全部只用已收盘K线):
   1. 日线/4H: 最近两个递降 pivot high 连成下降趋势线
