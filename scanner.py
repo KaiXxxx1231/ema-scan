@@ -46,6 +46,8 @@ NOTIFY_BREAKOUT = os.getenv("NOTIFY_BREAKOUT", "1") == "1"
 
 TG_TOKEN = os.getenv("TG_TOKEN", "")
 TG_CHAT_ID = os.getenv("TG_CHAT_ID", "")
+MIN_VOL = float(os.getenv("MIN_VOL", "500000"))   # ALL模式: 24h成交额(USDT)下限
+SKIP = {"BTCUSDT", "ETHUSDT", "USDCUSDT", "FDUSDUSDT", "TUSDUSDT", "USDEUSDT", "DAIUSDT"}
 STATE_FILE = "state.json"
 SYMBOLS_FILE = "symbols.txt"
 
@@ -81,18 +83,20 @@ def fetch(inst, bar, limit=300):
 
 
 def load_symbols():
-    syms = []
+    syms, excl = [], set()
     if os.path.exists(SYMBOLS_FILE):
         for line in open(SYMBOLS_FILE, encoding="utf-8"):
-            s = line.split("#")[0].strip()
-            if not s:
+            x = line.split("#")[0].strip()
+            if not x:
                 continue
-            if s.upper().startswith("ALL"):
-                n = int(s.split(":")[1]) if ":" in s else 100
+            if x.startswith("-"):
+                excl.add(x[1:].strip().upper())
+            elif x.upper().startswith("ALL"):
+                n = int(x.split(":")[1]) if ":" in x else 100
                 syms += top_swaps(n)
             else:
-                syms.append(s)
-    return list(dict.fromkeys(syms))
+                syms.append(x)
+    return [x for x in dict.fromkeys(syms) if x.upper() not in excl]
 
 
 def top_swaps(n):
@@ -102,7 +106,9 @@ def top_swaps(n):
     arr = []
     for t in j["data"]:
         try:
-            arr.append((float(t.get("usdtVolume") or t.get("quoteVolume") or 0), t["symbol"]))
+            v = float(t.get("usdtVolume") or t.get("quoteVolume") or 0)
+            if v >= MIN_VOL and t["symbol"] not in SKIP:
+                arr.append((v, t["symbol"]))
         except Exception:
             pass
     arr.sort(reverse=True)
@@ -407,9 +413,20 @@ def main():
 
     st = load_state()
     sent = 0
-    for inst in symbols:
-        res = analyze(inst)
-        time.sleep(0.1)
+    from concurrent.futures import ThreadPoolExecutor
+
+    def work(inst):
+        try:
+            r = analyze(inst)
+        except Exception as ex:
+            print("分析失败", inst, ex)
+            r = None
+        time.sleep(0.05)
+        return inst, r
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = list(pool.map(work, symbols))
+    for inst, res in results:
         if not res:
             continue
         for e in res["events"]:
