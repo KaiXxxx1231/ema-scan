@@ -1,0 +1,7 @@
+# 一行一个 Bitget USDT永续合约 (格式: ZETAUSDT), # 后面是注释
+ZETAUSDT
+BTCUSDT
+ETHUSDT
+SOLUSDT
+# 扫成交额前100的USDT永续, 想开就去掉下一行的 #
+# ALL:100
