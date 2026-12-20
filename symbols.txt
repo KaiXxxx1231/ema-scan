@@ -1,7 +1,6 @@
-# 一行一个 Bitget USDT永续合约 (格式: ZETAUSDT), # 后面是注释
-ZETAUSDT
-BTCUSDT
-ETHUSDT
-SOLUSDT
-# 扫成交额前100的USDT永续, 想开就去掉下一行的 #
-# ALL:100
+# 山寨币大盘子: Bitget USDT永续成交额前300
+# 自动排除 BTC/ETH/稳定币, 且24h成交额需 >= 50万U (可用环境变量 MIN_VOL 调整)
+ALL:300
+
+# 手动排除: 前面加减号
+# -XXXUSDT
